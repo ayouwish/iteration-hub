@@ -4735,7 +4735,10 @@ def main(argv=None):
     p = sub.add_parser("serve", help="打开本地可写面板（双击启动器等价）")
     p.add_argument("--port", type=int, default=8787)
     p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--token", default=None)
+    p.add_argument("--read-only", action="store_true")
     p.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
+    p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("projects", help="列出所有项目")
     p.set_defaults(func=cmd_projects)
