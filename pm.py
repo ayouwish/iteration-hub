@@ -998,6 +998,8 @@ def compute(cfg: dict, state: dict, events: list) -> dict:
         "timeline": {"days": [d.isoformat() for d in days], "series": series},
         "next_actions": actions[:8],
         "backlog": backlog,
+        "feedback_open": len(feedback_rows(state, status="open")),
+        "feedback_blocking": len(feedback_rows(state, status="open", blocking=True)),
     }
 
 
@@ -1157,6 +1159,7 @@ HTML_TEMPLATE = r"""<!doctype html>
 </header>
 <main>
   <section class="kpis" id="kpis"></section>
+  <section class="panel"><h2>反馈收件箱</h2><div id="feedback"></div></section>
   <section class="panel"><h2>各端进度</h2><div id="bars"></div></section>
   <section class="panel"><h2>需求 × 泳道</h2><div class="scroll"><table id="matrix"></table></div>
     <div class="hint">单元格：· 未开始 · ◐ 进行中 · ✕ 阻塞 · ◑ 待验收 · ✓ 完成 · — 不涉及；悬停看 ETA / 阻塞原因 / revision</div></section>
@@ -1216,6 +1219,20 @@ const cards = [
 ];
 document.getElementById('kpis').innerHTML = cards.map(c =>
   '<div class="card kpi"><div class="k">' + esc(c[0]) + '</div><div class="v">' + esc(c[1]) + '</div><div class="s">' + esc(c[2]) + '</div></div>').join('');
+
+const FB = S.feedback || [];
+const fbOpen = FB.filter(t => t.status === 'open');
+const fbBlock = fbOpen.filter(t => t.blocking);
+document.getElementById('feedback').innerHTML =
+  '<div class="hint">open: <b>' + fbOpen.length + '</b> · blocking: <b>' + fbBlock.length + '</b></div>' +
+  (FB.length ? '<ul style="list-style:none;padding:0">' + FB.map(t => {
+    const replies = (t.replies || []).map(r =>
+      '<li style="margin-left:18px;color:#94a3b8">' + esc(r.session || '-') + ': ' + esc(r.text) + '</li>').join('');
+    return '<li style="margin:8px 0"><b>' + esc(t.id) + '</b> ' +
+      esc(t.feature) + ':' + esc(t.platform) + ' · ' + esc(t.status) +
+      (t.blocking ? ' <span style="color:#f87171">[阻塞]</span>' : '') + '<br>' +
+      esc(t.question) + (replies ? '<ul style="list-style:none;padding:0">' + replies + '</ul>' : '') + '</li>';
+  }).join('') + '</ul>' : '<div class="hint">没有反馈</div>');
 
 document.getElementById('bars').innerHTML = C.platforms.map(p => {
   const d = M.per_platform[p];
@@ -1583,6 +1600,12 @@ def build_one(cfg: dict, quiet: bool = False) -> dict:
         },
         "features": features,
         "metrics": metrics,
+        "feedback": feedback_rows(state),
+        "feedback_metrics": {
+            "open": len([t for t in feedback_rows(state) if t.get("status") == "open"]),
+            "blocking": len([t for t in feedback_rows(state)
+                             if t.get("status") == "open" and t.get("blocking")]),
+        },
         "machines_last_seen": last_seen,
     }
     out = out_dir()
@@ -1638,7 +1661,7 @@ def render_index(docs: dict, hub: dict, editable: bool = False, serve: bool = Fa
             f'<div class="pbig">{len(m["releasable"])}/{total}'
             f'<span> 可发布 · {pct}%</span></div>'
             f'<div class="psub">阻塞 {m["blocked_slots"]} · 待认领 {m["queued"]} · '
-            f'漂移 {m["drift"]} · 风险 {len(m["risks"])}</div>'
+            f'漂移 {m["drift"]} · 风险 {len(m["risks"])} · 反馈 {m.get("feedback_open", 0)}</div>'
             f'<div class="planebar">{lanes}</div></a>'
         )
     sync = ('<button id="sync">同步</button><span id="msg" class="msg"></span>'
@@ -3136,6 +3159,11 @@ def cmd_set(a):
             die("--eta 需要 YYYY-MM-DD")
     if a.status == "blocked" and not a.blocked_by:
         warn("blocked 状态建议用 --blocked-by 写明原因，面板会直接展示")
+    if a.status == "done":
+        state = fold(cfg, feats, read_events())
+        blockers = task_open_feedback(state, a.feature, a.platform, blocking_only=True)
+        if blockers:
+            die("存在未关闭的阻塞反馈: " + ", ".join(t["id"] for t in blockers))
     ts = now_utc()
     ev = {
         "id": f"{sanitize(machine_name(cfg))}-{ts}-{secrets.token_hex(3)}",
@@ -3272,7 +3300,8 @@ def cmd_sync(a):
 # --------------------------------------------------------------------------
 # 远程模式：CLI → 远程 pm 服务（HTTP API）
 # --------------------------------------------------------------------------
-REMOTE_CMDS = {"next", "task", "report", "dispatch", "queue", "projects", "bind"}
+REMOTE_CMDS = {"next", "task", "report", "dispatch", "queue", "projects", "bind",
+               "ask", "inbox", "reply", "close", "thread"}
 
 
 def client_file() -> Path:
@@ -3700,6 +3729,12 @@ def handle_api(path: str, body: dict, cfg: dict) -> dict:
             return {"ok": False, "error": f"状态非法: {status}"}
         if status == "blocked" and not body.get("blocked_by"):
             return {"ok": False, "error": "状态为阻塞时需要填写阻塞原因"}
+        if status == "done":
+            state = fold(cfg, feats, read_events())
+            blockers = task_open_feedback(state, fid, lane, blocking_only=True)
+            if blockers:
+                return {"ok": False, "error": "存在未关闭的阻塞反馈: "
+                        + ", ".join(t["id"] for t in blockers)}
         eta = body.get("eta")
         if eta:
             try:
@@ -4701,34 +4736,6 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=8787)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
-    p.add_argument("--read-only", dest="read_only", action="store_true",
-                   help="只读模式（不暴露写入 API）")
-    p.add_argument("--token", default=None, help="远程写入 token（也可用 PM_TOKEN）")
-    p.set_defaults(func=cmd_serve)
-
-    p = sub.add_parser("gen", help="生成令牌 / 屏幕规格（build 会自动调用）")
-    p.add_argument("what", nargs="?", default="all", choices=["all", "tokens", "screens"])
-    p.set_defaults(func=cmd_gen)
-
-    sub.add_parser("check", help="静态检查：revision / 令牌 / 屏幕规格").set_defaults(func=cmd_check)
-
-    sub.add_parser("doctor", help="自检").set_defaults(func=cmd_doctor)
-
-    p = sub.add_parser("roadmap", help="查看/设置默认 roadmap 仓库路径")
-    p.add_argument("path", nargs="?")
-    p.set_defaults(func=cmd_roadmap)
-
-    p = sub.add_parser("connect", help="配置远程 pm 地址（保存到 ~/.pm/client.json）")
-    p.add_argument("url", nargs="?")
-    p.add_argument("--token")
-    p.add_argument("--clear", action="store_true")
-    p.set_defaults(func=cmd_connect)
-
-    p = sub.add_parser("bind", help="把当前 DSH 会话绑定到项目/泳道")
-    p.add_argument("project", nargs="?")
-    p.add_argument("--lane", default=None)
-    p.add_argument("--clear", action="store_true")
-    p.set_defaults(func=cmd_bind)
 
     p = sub.add_parser("projects", help="列出所有项目")
     p.set_defaults(func=cmd_projects)
