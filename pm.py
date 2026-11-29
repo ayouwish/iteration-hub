@@ -297,7 +297,7 @@ def append_event(ev: dict):
     p = d / f"{ev['ts'][:7]}.jsonl"
     with p.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
-    if ev.get("type") in ("status", "claim") and auto_sync_enabled():
+    if ev.get("type") in ("status", "claim", "feedback", "feedback_reply") and auto_sync_enabled():
         auto_sync()
 
 
@@ -466,6 +466,7 @@ def fold(cfg: dict, feats: dict, events: list) -> dict:
             "feature": f,
             "platforms": plats,
             "notes": [],
+            "feedback": {},
             "contract": dict(f.get("contract") or {}),
             "last_event": None,
         }
@@ -521,6 +522,57 @@ def fold(cfg: dict, feats: dict, events: list) -> dict:
         elif t == "contract":
             s["contract"] = dict(ev.get("value") or {})
             s["contract"]["updated_at"] = ev.get("ts")
+        elif t == "feedback":
+            v = dict(ev.get("value") or {})
+            fb_id = v.get("id") or ev.get("id")
+            if fb_id:
+                thread = s["feedback"].get(fb_id)
+                if thread is None:
+                    thread = {
+                        "id": fb_id,
+                        "feature": ev.get("feature"),
+                        "platform": ev.get("platform"),
+                        "question": v.get("question") or "",
+                        "blocking": bool(v.get("blocking")),
+                        "status": v.get("status") or "open",
+                        "session": v.get("session"),
+                        "created_at": ev.get("ts"),
+                        "replies": [],
+                    }
+                    s["feedback"][fb_id] = thread
+                else:
+                    thread["question"] = v.get("question") or thread.get("question") or ""
+                    thread["blocking"] = bool(v.get("blocking"))
+                    thread["session"] = v.get("session") or thread.get("session")
+                    if v.get("status"):
+                        thread["status"] = v["status"]
+        elif t == "feedback_reply":
+            v = dict(ev.get("value") or {})
+            fb_id = v.get("id")
+            if fb_id:
+                thread = s["feedback"].get(fb_id)
+                if thread is None:
+                    # 同一秒内事件可能乱序：先回复后创建，占位后再由 feedback 事件补全
+                    thread = {
+                        "id": fb_id,
+                        "feature": ev.get("feature"),
+                        "platform": ev.get("platform"),
+                        "question": "",
+                        "blocking": False,
+                        "status": v.get("status") or "open",
+                        "session": None,
+                        "created_at": ev.get("ts"),
+                        "replies": [],
+                    }
+                    s["feedback"][fb_id] = thread
+                thread["replies"].append({
+                    "ts": ev.get("ts"),
+                    "session": v.get("session"),
+                    "text": v.get("text") or "",
+                    "status": v.get("status") or "open",
+                })
+                if v.get("status"):
+                    thread["status"] = v["status"]
         elif t == "note":
             s["notes"].append(
                 {"ts": ev.get("ts"), "machine": ev.get("machine"), "text": ev.get("value")}
@@ -531,6 +583,46 @@ def fold(cfg: dict, feats: dict, events: list) -> dict:
     for s in state.values():
         s["notes"] = s["notes"][-5:]
     return state
+
+
+
+def feedback_rows(state, feature=None, lane=None, status=None, blocking=None):
+    rows = []
+    for fid, s in state.items():
+        if feature and fid != feature:
+            continue
+        for thread in s.get("feedback", {}).values():
+            if lane and thread.get("platform") != lane:
+                continue
+            if status and thread.get("status") != status:
+                continue
+            if blocking is not None and bool(thread.get("blocking")) != bool(blocking):
+                continue
+            rows.append(thread)
+    rows.sort(key=lambda x: x.get("created_at") or "")
+    return rows
+
+
+def find_feedback(state, fb_id):
+    for fid, s in state.items():
+        thread = s.get("feedback", {}).get(fb_id)
+        if thread is not None:
+            return fid, thread
+    return None, None
+
+
+def task_open_feedback(state, fid, lane, blocking_only=False):
+    s = state.get(fid) or {}
+    rows = []
+    for thread in s.get("feedback", {}).values():
+        if thread.get("platform") != lane or thread.get("status") != "open":
+            continue
+        if blocking_only and not thread.get("blocking"):
+            continue
+        rows.append(thread)
+    rows.sort(key=lambda x: x.get("created_at") or "")
+    return rows
+
 
 
 # --------------------------------------------------------------------------
@@ -2319,6 +2411,13 @@ def task_brief(cfg: dict, state: dict, fid: str, lane: str) -> str:
             f"{v.get('name', k)}（{v.get('role', '')}）" for k, v in repos.items()))
     if f.get("acceptance"):
         lines += ["", "## 验收"] + [f"- {x}" for x in f["acceptance"]]
+    open_fb = task_open_feedback(state, fid, lane)
+    if open_fb:
+        lines += ["", "## 待回复反馈"]
+        for t in open_fb:
+            mark = "[阻塞] " if t.get("blocking") else ""
+            lines.append(f"- {mark}{t['id']} {t.get('question')}（{t.get('session') or '-'}）")
+        lines.append("- 处理：`pm reply <id> \"...\"` / `pm close <id>`")
     lines += [
         "",
         "## 工作约定",
@@ -2467,6 +2566,10 @@ def report_task(cfg: dict, state: dict, fid, lane, sess: str, status=None,
         fid, lane = found[0]
     if fid not in state or lane not in state[fid]["platforms"]:
         die(f"任务不存在: {fid}:{lane}")
+    if status == "done":
+        blockers = task_open_feedback(state, fid, lane, blocking_only=True)
+        if blockers:
+            die("存在未关闭的阻塞反馈: " + ", ".join(t["id"] for t in blockers))
     if status:
         ev = _event(cfg, type="status", feature=fid, platform=lane,
                     value=status, session=sess)
@@ -2903,6 +3006,62 @@ def cmd_asset(a):
     print("  assets.json 已更新；pm sync 提交（二进制不进 git 时把 assets 目录排除）")
 
 
+
+
+def cmd_ask(a):
+    cfg = load_cfg()
+    state = fold(cfg, load_features(), read_events())
+    fid, lane = parse_task_ref(a.task, a.lane, cfg)
+    if not lane:
+        die("请指定泳道，例如 F-2026-11-07:iteration-hub")
+    thread = create_feedback(cfg, state, fid, lane, a.question, a.blocking,
+                             current_session(cfg, a.session))
+    print(f"已提交反馈: {thread['id']}")
+    print(f"  {fid}:{lane} {'[阻塞] ' if thread['blocking'] else ''}{thread['question']}")
+    print("PM 可用 pm inbox 查看，pm reply <id> \"...\" 回复")
+
+
+def cmd_inbox(a):
+    cfg = load_cfg()
+    state = fold(cfg, load_features(), read_events())
+    status = None if a.all else (a.status or "open")
+    rows = feedback_rows(state, feature=a.feature, lane=a.lane, status=status)
+    if not rows:
+        print("没有反馈。")
+        return
+    for t in rows:
+        mark = "[阻塞] " if t.get("blocking") else ""
+        print(f"{t['id']}  {t.get('feature')}:{t.get('platform')}  {t.get('status')}  "
+              f"{mark}{t.get('question')}  ({t.get('session') or '-'})")
+
+
+def cmd_thread(a):
+    cfg = load_cfg()
+    state = fold(cfg, load_features(), read_events())
+    fid, thread = find_feedback(state, a.id)
+    if thread is None:
+        die(f"反馈不存在: {a.id}")
+    mark = "[阻塞] " if thread.get("blocking") else ""
+    print(f"{thread['id']}  {fid}:{thread.get('platform')}  {thread.get('status')}  {mark}")
+    print(f"Q: {thread.get('question')}")
+    for r in thread.get("replies", []):
+        print(f"  [{r.get('session') or '-'}] {r.get('text')}  ({r.get('status')})")
+
+
+def cmd_reply(a):
+    cfg = load_cfg()
+    state = fold(cfg, load_features(), read_events())
+    result = reply_feedback(cfg, state, a.id, a.text, current_session(cfg, a.session))
+    print(f"已回复 {result['id']}（{result['status']}）")
+
+
+def cmd_close(a):
+    cfg = load_cfg()
+    state = fold(cfg, load_features(), read_events())
+    result = reply_feedback(cfg, state, a.id, a.text, current_session(cfg, a.session), close=True)
+    print(f"已关闭 {result['id']}")
+
+
 def cmd_projects(a):
     hub = load_hub()
     sess = session_id()
@@ -3279,6 +3438,63 @@ def run_remote(cmd, a, url, token):
             "blocked_by": a.blocked_by, "eta": a.eta})
         print(r.get("message", "已上报"))
         return
+    if cmd == "ask":
+        ref = a.task
+        project = os.environ.get("PM_PROJECT")
+        if "/" in ref:
+            project, ref = ref.split("/", 1)
+        fid, lane = ((ref.split(":", 1) + [a.lane])[:2] if ":" in ref else (ref, a.lane))
+        r = remote_call(url, token, "POST", "/api/feedback", {
+            "project": project, "session": sess, "feature": fid, "platform": lane,
+            "question": a.question, "blocking": bool(a.blocking)})
+        fb = r.get("feedback") or {}
+        print(f"已提交反馈: {fb.get('id')}")
+        print(f"  {fid}:{lane} {'[阻塞] ' if fb.get('blocking') else ''}{fb.get('question')}")
+        print("PM 可用 pm inbox 查看，pm reply <id> \"...\" 回复")
+        return
+    if cmd == "inbox":
+        from urllib.parse import urlencode
+        params = {"session": sess, "status": "all" if a.all else (a.status or "open")}
+        if a.feature:
+            params["feature"] = a.feature
+        if a.lane:
+            params["lane"] = a.lane
+        r = remote_call(url, token, "GET", "/api/feedback?" + urlencode(params))
+        rows = r.get("feedback") or []
+        if not rows:
+            print("没有反馈。")
+            return
+        for t in rows:
+            mark = "[阻塞] " if t.get("blocking") else ""
+            print(f"{t.get('id')}  {t.get('feature')}:{t.get('platform')}  {t.get('status')}  "
+                  f"{mark}{t.get('question')}  ({t.get('session') or '-'})")
+        return
+    if cmd == "reply":
+        r = remote_call(url, token, "POST", "/api/feedback/reply", {
+            "project": os.environ.get("PM_PROJECT"), "session": sess,
+            "id": a.id, "text": a.text})
+        print(f"已回复 {r.get('id')}（{r.get('status')}）")
+        return
+    if cmd == "close":
+        r = remote_call(url, token, "POST", "/api/feedback/close", {
+            "project": os.environ.get("PM_PROJECT"), "session": sess,
+            "id": a.id, "text": a.text})
+        print(f"已关闭 {r.get('id')}")
+        return
+    if cmd == "thread":
+        from urllib.parse import urlencode
+        r = remote_call(url, token, "GET",
+                        "/api/feedback?" + urlencode({"session": sess, "status": "all"}))
+        found = next((t for t in (r.get("feedback") or []) if t.get("id") == a.id), None)
+        if not found:
+            die(f"反馈不存在: {a.id}")
+        mark = "[阻塞] " if found.get("blocking") else ""
+        print(f"{found.get('id')}  {found.get('feature')}:{found.get('platform')}  "
+              f"{found.get('status')}  {mark}")
+        print(f"Q: {found.get('question')}")
+        for reply in found.get("replies", []):
+            print(f"  [{reply.get('session') or '-'}] {reply.get('text')}  ({reply.get('status')})")
+        return
     if cmd == "dispatch":
         ref = a.task
         if "/" in ref:
@@ -3395,11 +3611,83 @@ def meta_info(editable: bool) -> dict:
     }
 
 
+
+
+def create_feedback(cfg, state, fid, lane, question, blocking, sess):
+    if fid not in state:
+        die(f"需求不存在: {fid}")
+    if lane not in state[fid]["platforms"]:
+        die(f"泳道不存在: {lane}")
+    question = (question or "").strip()
+    if not question:
+        die("反馈问题不能为空")
+    fb_id = "fb-" + now_utc().replace("-", "").replace(":", "").replace("Z", "") + "-" + secrets.token_hex(3)
+    append_event(_event(cfg, type="feedback", feature=fid, platform=lane, value={
+        "id": fb_id,
+        "question": question,
+        "blocking": bool(blocking),
+        "status": "open",
+        "session": sess,
+        "at": now_utc(),
+    }))
+    return {
+        "id": fb_id,
+        "feature": fid,
+        "platform": lane,
+        "question": question,
+        "blocking": bool(blocking),
+        "status": "open",
+        "session": sess,
+        "replies": [],
+    }
+
+
+def reply_feedback(cfg, state, fb_id, text, sess, close=False):
+    fid, thread = find_feedback(state, fb_id)
+    if thread is None:
+        die(f"反馈不存在: {fb_id}")
+    status = "resolved" if close else thread.get("status", "open")
+    append_event(_event(cfg, type="feedback_reply", feature=fid,
+                        platform=thread.get("platform"), value={
+                            "id": fb_id,
+                            "text": text or "",
+                            "status": status,
+                            "session": sess,
+                            "at": now_utc(),
+                        }))
+    return {"id": fb_id, "feature": fid, "status": status}
+
+
 def handle_api(path: str, body: dict, cfg: dict) -> dict:
     if path == "/api/sync":
         return sync_hub(cfg)
     feats = load_features()
     lanes = cfg["lanes"]
+    if path == "/api/feedback":
+        fid = str(body.get("feature") or "")
+        lane = str(body.get("platform") or body.get("lane") or "")
+        question = str(body.get("question") or "").strip()
+        state = fold(cfg, feats, read_events())
+        if fid not in state:
+            return {"ok": False, "error": f"需求不存在: {fid}"}
+        if lane not in state[fid]["platforms"]:
+            return {"ok": False, "error": f"泳道不存在: {lane}"}
+        if not question:
+            return {"ok": False, "error": "反馈问题不能为空"}
+        thread = create_feedback(cfg, state, fid, lane, question,
+                                 body.get("blocking"),
+                                 str(body.get("session") or "remote"))
+        return {"ok": True, "feedback": thread}
+    if path in ("/api/feedback/reply", "/api/feedback/close"):
+        state = fold(cfg, feats, read_events())
+        fb_id = str(body.get("id") or "")
+        fid, thread = find_feedback(state, fb_id)
+        if thread is None:
+            return {"ok": False, "error": f"反馈不存在: {fb_id}"}
+        result = reply_feedback(cfg, state, fb_id, body.get("text"),
+                                str(body.get("session") or "remote"),
+                                close=(path == "/api/feedback/close"))
+        return {"ok": True, **result}
     if path == "/api/task":
         fid = str(body.get("feature") or "")
         lane = str(body.get("platform") or "")
@@ -3955,6 +4243,13 @@ class HubHandler(BaseHTTPRequestHandler):
         lane_arg = body.get("lane")
         if bound_lane and lane_arg and lane_arg != bound_lane:
             return {"ok": False, "error": f"本会话绑定在泳道 {bound_lane}，不能上报 {lane_arg}"}
+        feature_arg = body.get("feature")
+        lane_check = lane_arg or bound_lane
+        if body.get("status") == "done" and feature_arg and lane_check:
+            blockers = task_open_feedback(state, str(feature_arg), str(lane_check), blocking_only=True)
+            if blockers:
+                return {"ok": False, "error": "存在未关闭的阻塞反馈: "
+                        + ", ".join(t["id"] for t in blockers)}
         fid, lane, msg = report_task(
             cfg, state, body.get("feature"), lane_arg, sess,
             body.get("status"), body.get("rev"), body.get("note"),
@@ -3994,6 +4289,23 @@ class HubHandler(BaseHTTPRequestHandler):
                     self._json(200, {"ok": True, "assets": rows})
                 elif path.startswith("/api/assets/"):
                     self._serve_asset(path.rsplit("/", 1)[-1])
+                elif path == "/api/feedback":
+                    from urllib.parse import parse_qs, urlparse
+                    q = parse_qs(urlparse(self.path).query)
+                    feature = (q.get("feature") or [None])[0]
+                    lane = (q.get("lane") or [None])[0]
+                    status = (q.get("status") or ["open"])[0]
+                    if status == "all":
+                        status = None
+                    blocking = (q.get("blocking") or [None])[0]
+                    blocking = None if blocking is None else blocking.lower() in ("1", "true", "yes")
+                    with self.lock:
+                        use_project(self._project())
+                        cfg = load_cfg()
+                        state = fold(cfg, load_features(), read_events())
+                        rows = feedback_rows(state, feature=feature, lane=lane,
+                                             status=status, blocking=blocking)
+                    self._json(200, {"ok": True, "feedback": rows})
                 elif path == "/api/state":
                     with self.lock:
                         use_project(self._project())
@@ -4297,6 +4609,37 @@ def main(argv=None):
     p.add_argument("--eta")
     p.add_argument("--session")
     p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("ask", help="worker 发起需求反馈")
+    p.add_argument("task", help="需求:泳道，如 F-2026-11-07:iteration-hub")
+    p.add_argument("question")
+    p.add_argument("lane", nargs="?")
+    p.add_argument("--blocking", action="store_true")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_ask)
+
+    p = sub.add_parser("inbox", help="PM 查看反馈收件箱")
+    p.add_argument("--feature")
+    p.add_argument("--lane")
+    p.add_argument("--status", default="open")
+    p.add_argument("--all", action="store_true")
+    p.set_defaults(func=cmd_inbox)
+
+    p = sub.add_parser("reply", help="回复反馈")
+    p.add_argument("id")
+    p.add_argument("text")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_reply)
+
+    p = sub.add_parser("close", help="关闭反馈")
+    p.add_argument("id")
+    p.add_argument("--text", default="")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_close)
+
+    p = sub.add_parser("thread", help="查看反馈线程")
+    p.add_argument("id")
+    p.set_defaults(func=cmd_thread)
 
     p = sub.add_parser("queue", help="查看派工队列")
     p.set_defaults(func=cmd_queue)
